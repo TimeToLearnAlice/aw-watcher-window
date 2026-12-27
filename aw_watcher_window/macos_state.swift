@@ -66,3 +66,67 @@ func shouldAttemptTitleNotificationRegistration(
 func browserHeartbeatAfterContextFailure(app: String) -> BrowserFallbackHeartbeat {
   return BrowserFallbackHeartbeat(app: app, title: "", url: nil)
 }
+
+/// Resizing a window fires a burst of sub-second heartbeats with the same
+/// data; those are throttled. A heartbeat whose app, title or URL changed is
+/// never throttled: dropping it would credit the new window to the previous
+/// one until the next 10 s poll.
+func heartbeatIsThrottled(secondsSinceLast: TimeInterval?, dataUnchanged: Bool) -> Bool {
+  guard let secondsSinceLast = secondsSinceLast else {
+    return false
+  }
+  return dataUnchanged && secondsSinceLast <= 0.5
+}
+
+/// AXIdentifier of Zoom's meeting window. Its AX title is always "Zoom Meeting".
+let ZOOM_MEETING_WINDOW_IDENTIFIER = "zm.meeting.window.main"
+
+/// AXIdentifier of the meeting window's direct child whose AXDescription is the meeting topic.
+let ZOOM_MEETING_TOPIC_IDENTIFIER = "MeetingTopBarInfoButton"
+
+/// Only the meeting window carries a topic; Zoom's main, chat and settings windows keep their own titles.
+func isZoomMeetingWindow(identifier: String?) -> Bool {
+  return identifier == ZOOM_MEETING_WINDOW_IDENTIFIER
+}
+
+/// A usable topic replaces the window title; otherwise keep whatever title the window actually had.
+func zoomMeetingTitle(topic: String?, windowTitle: String) -> String {
+  let trimmed = topic?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+  return trimmed.isEmpty ? windowTitle : trimmed
+}
+
+/// Exclusion rules must also see the title that was replaced, so a pattern
+/// written for the original window title keeps redacting the heartbeat.
+func titlesForExclusionCheck(finalTitle: String, originalTitle: String?) -> [String] {
+  guard let originalTitle = originalTitle, originalTitle != finalTitle else {
+    return [finalTitle]
+  }
+  return [finalTitle, originalTitle]
+}
+
+/// Seconds after an activation or focused-window notification at which the
+/// foreground window is read again. AppKit makes a window key, and AX starts
+/// reporting it as focused (with its title), slightly after the notification
+/// fires. A single read can return the previous window, or fail with
+/// kAXErrorCannotComplete right after an app activates, and the 10 s poll was
+/// the only correction, so a whole interval was recorded under the wrong
+/// title (ActivityWatch/aw-watcher-window#183). Re-reads are cheap and
+/// idempotent: identical heartbeats merge, and every re-read stays well
+/// inside the poll interval.
+let focusSettleDelays: [TimeInterval] = [0.25, 1.0, 3.0]
+
+/// The longest time between two heartbeats that is still merged. The watcher
+/// polls every 10 s, so a much longer gap means nothing was observed in it,
+/// usually because the computer was asleep or off.
+let maxMergeGap: TimeInterval = 60
+
+/// The pulsetime that merges a heartbeat with the time since the last one the
+/// server accepted (nil for the first one), or nil if the time between them
+/// must stay a gap. The gap is measured between the heartbeats' own
+/// timestamps, so a backlog delivered late still merges.
+func mergePulsetime(secondsSinceLastSent: TimeInterval?) -> TimeInterval? {
+  guard let seconds = secondsSinceLastSent else {
+    return 1
+  }
+  return seconds > maxMergeGap ? nil : seconds + 1
+}

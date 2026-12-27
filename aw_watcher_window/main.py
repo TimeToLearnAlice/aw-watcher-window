@@ -245,7 +245,7 @@ def main():
                 print("KeyboardInterrupt")
                 kill_process(p.pid)
         else:
-            heartbeat_loop(
+            status = heartbeat_loop(
                 client,
                 bucket_id,
                 poll_time=args.poll_time,
@@ -265,6 +265,8 @@ def main():
                 research_app_category_map=research_app_category_map,
                 privacy_filter_rules=privacy_filter_rules,
             )
+            if status:
+                sys.exit(status)
 
 
 def heartbeat_loop(
@@ -278,7 +280,14 @@ def heartbeat_loop(
     research_category_map=None,
     research_app_category_map=None,
     privacy_filter_rules=None,
-):
+) -> int:
+    """
+    Poll the active window until something ends the loop.
+
+    Returns the exit status for the process: 0 when the parent process is gone,
+    1 after an error. aw-qt restarts a module that exits with an error, but takes
+    status 0 for an intentional stop and leaves it off.
+    """
     # State for X display-connection error backoff (Linux only).
     _xconn_error_logged = False
     _xconn_backoff = poll_time  # grows exponentially up to 60s on repeated failures
@@ -315,9 +324,9 @@ def heartbeat_loop(
             except OSError:
                 # Logging itself can raise OSError when stdout is closed
                 # (e.g. [Errno 5] Input/output error on a closed pipe).
-                # Swallow it so we still reach the break below.
+                # Swallow it so we still reach the return below.
                 pass
-            break
+            return 1
         except Exception as exc:
             # Check for X display connection / authorisation failures before
             # falling through to the generic "log full traceback" path.
@@ -380,7 +389,7 @@ def heartbeat_loop(
                         )
                 _error_repeats += 1
             except OSError:
-                break
+                return 1
             # Back off on *sustained* failures (2+ consecutive errors) up to
             # 60s between polls.  Skipping backoff on the very first error
             # avoids adding extra delay for transient glitches, which could
@@ -447,6 +456,8 @@ def heartbeat_loop(
 
         sleep(poll_time)
 
+    return 0
+
 
 def transform_window(
     current_window,
@@ -466,11 +477,13 @@ def transform_window(
             return None
 
     # Treat an unavailable title like the empty title some backends return.
-    # Keep the original title for exclusion checks after privacy redaction.
     original_title = current_window.get("title")
     if not isinstance(original_title, str):
         original_title = ""
         current_window = {**current_window, "title": original_title}
+    # Remember the title before privacy redaction can hide a match. Do not
+    # alter it yet: drop rules must still see the original value.
+    original_window = current_window
 
     # Privacy filter runs next — sensitive events never reach other transforms
     if privacy_filter_rules:
@@ -496,11 +509,26 @@ def transform_window(
         current_window["title"] = "excluded"
         title_excluded = True
     else:
-        # Keep a privacy rule's replacement when only the original title
-        # matched, but still remove the URL that identifies the excluded page.
         title_excluded = any(
             pattern.search(original_title) for pattern in exclude_titles or []
         )
+        if title_excluded:
+            # Only the original title matched. A redaction replaced all of it,
+            # so keep the user's replacement. A rewrite leaves the rest of the
+            # title, which must not be logged: see what the rules do without it.
+            redacted = apply_privacy_filters(
+                original_window,
+                [r for r in privacy_filter_rules or [] if r["action"] != "rewrite"],
+            )
+            title = redacted["title"] if redacted else original_title
+            # A replacement that itself matches an exclusion is excluded too,
+            # as in the first branch above.
+            current_window["title"] = (
+                "excluded"
+                if title == original_title
+                or any(pattern.search(title) for pattern in exclude_titles or [])
+                else title
+            )
 
     if title_excluded:
         # The URL identifies the page at least as precisely as the title, so an

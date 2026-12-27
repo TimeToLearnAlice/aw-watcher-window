@@ -156,6 +156,12 @@ var researchEnabled = false
 var researchCategoryMap: [(pattern: String, category: String)] = []
 var researchAppCategoryMap: [(app: String, category: String)] = []
 
+// Set on the first checkAccess() call so the helper prompts for
+// accessibility access at most once per launch. Later checks poll silently
+// so a grant made in Settings still takes effect without a restart, instead
+// of re-prompting every 10s via start()'s retry loop.
+var hasPromptedForAccess = false
+
 let researchBrowserApps = Set([
   "chrome",
   "google chrome",
@@ -491,10 +497,13 @@ final class HeartbeatSender: @unchecked Sendable {
     lock.lock()
     defer { lock.unlock() }
 
-    // if you resize a window a ton of events (subsecond) will be fired
-    // we enforce a 1s minimum gap between events to avoid this
-    if let last = lastEnqueued, heartbeat.timestamp.timeIntervalSince(last.timestamp) <= 0.5 {
-      debug("skipping heartbeat, last heartbeat was sent 1s ago")
+    // Resizing a window fires a burst of sub-second events with unchanged
+    // data; skip those. A changed window or title always goes through.
+    if heartbeatIsThrottled(
+      secondsSinceLast: lastEnqueued.map { heartbeat.timestamp.timeIntervalSince($0.timestamp) },
+      dataUnchanged: lastEnqueued?.data == heartbeat.data
+    ) {
+      debug("skipping heartbeat, unchanged and within 0.5s of the last one")
       return
     }
     lastEnqueued = heartbeat
@@ -593,7 +602,12 @@ final class HeartbeatSender: @unchecked Sendable {
       return
     }
 
-    if let last = lastSent, last.data != heartbeat.data {
+    // nil after sleep or any other long silence: the old event is not extended
+    // and the new one starts fresh.
+    let pulsetime = mergePulsetime(
+      secondsSinceLastSent: lastSent.map { heartbeat.timestamp.timeIntervalSince($0.timestamp) })
+
+    if let pulsetime = pulsetime, let last = lastSent, last.data != heartbeat.data {
       debug("sending old heartbeat for merging")
       // unlike the python aw-client library, we do not enforce a `commit_interval` and instead send the old event (which is not invalid)
       // at the current time with a pulse value equal to the time since this event was originally sent. The aw-server will then merge
@@ -606,11 +620,10 @@ final class HeartbeatSender: @unchecked Sendable {
         timestamp: heartbeat.timestamp - 0.001,
         data: last.data
       )
-      try await sendHeartbeatSingle(refreshedOldHeartbeat, pulsetime: heartbeat.timestamp.timeIntervalSince(last.timestamp) + 1)
+      try await sendHeartbeatSingle(refreshedOldHeartbeat, pulsetime: pulsetime)
     }
 
-    let sinceLast = lastSent != nil ? heartbeat.timestamp.timeIntervalSince(lastSent!.timestamp) : 0
-    try await sendHeartbeatSingle(heartbeat, pulsetime: sinceLast + 1)
+    try await sendHeartbeatSingle(heartbeat, pulsetime: pulsetime ?? 0)
     lastSent = heartbeat
   }
 }
@@ -645,6 +658,8 @@ class MainThing {
   var oldWindow: AXUIElement?
   var titleNotificationRegistered = false
   var pollingTimer: Timer?
+  // Bumped on every focus event; settle re-reads from an older event are dropped.
+  var settleGeneration = 0
 
   var trackedPID: pid_t? {
     return foregroundApplication?.processIdentifier
@@ -711,6 +726,44 @@ class MainThing {
     return nil
   }
 
+  // Zoom's bundle identifier; its meeting window is always titled "Zoom
+  // Meeting". (localizedName is "Zoom" although the bundle is named zoom.us,
+  // so the identifier is the stable way to recognise it.)
+  let ZOOM_BUNDLE_IDS = ["us.zoom.xos"]
+
+  // Return the meeting topic shown in this Zoom window, or nil. Only direct
+  // children are read (the full tree is too slow), searched from the end
+  // because participant tiles come first. Don't log the topic here: it hasn't
+  // been through the title exclusion rules yet.
+  func zoomMeetingTopic(window: AXUIElement) -> String? {
+    var identifierRef: AnyObject?
+    AXUIElementCopyAttributeValue(window, kAXIdentifierAttribute as CFString, &identifierRef)
+    guard isZoomMeetingWindow(identifier: axString(identifierRef)) else { return nil }
+
+    let started = Date()
+    var childrenRef: AnyObject?
+    AXUIElementCopyAttributeValue(window, kAXChildrenAttribute as CFString, &childrenRef)
+    let children = (childrenRef as? [AXUIElement]) ?? []
+
+    var examined = 0
+    var topic: String? = nil
+    for child in children.reversed() {
+      examined += 1
+      var childIdentifierRef: AnyObject?
+      AXUIElementCopyAttributeValue(child, kAXIdentifierAttribute as CFString, &childIdentifierRef)
+      if axString(childIdentifierRef) == ZOOM_MEETING_TOPIC_IDENTIFIER {
+        var descriptionRef: AnyObject?
+        AXUIElementCopyAttributeValue(child, kAXDescriptionAttribute as CFString, &descriptionRef)
+        topic = axString(descriptionRef)
+        break
+      }
+    }
+
+    let elapsedMs = Int(Date().timeIntervalSince(started) * 1000)
+    debug("Zoom meeting window: examined \(examined) of \(children.count) children in \(elapsedMs) ms, topic found: \(topic != nil)")
+    return topic
+  }
+
   func elementPID(_ element: AXUIElement) -> pid_t? {
     var pid: pid_t = 0
     return AXUIElementGetPid(element, &pid) == .success ? pid : nil
@@ -727,6 +780,22 @@ class MainThing {
     } else {
       log("Activation notification lacked a live application; falling back to current foreground app")
       reconcileCurrentForegroundApp(source: "activation-fallback")
+    }
+    scheduleSettleReads()
+  }
+
+  // Re-read the foreground window shortly after a focus event, because the
+  // first read can still see the previous window or fail to read AX at all
+  // (ActivityWatch/aw-watcher-window#183). A newer focus event supersedes the
+  // pending re-reads of an older one.
+  func scheduleSettleReads() {
+    settleGeneration += 1
+    let generation = settleGeneration
+    for delay in focusSettleDelays {
+      DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+        guard let self = self, self.settleGeneration == generation else { return }
+        self.reconcileCurrentForegroundApp(source: "settle")
+      }
     }
   }
 
@@ -921,6 +990,7 @@ class MainThing {
 
     if notification == kAXFocusedWindowChangedNotification as CFString {
       refreshFocusedWindow(for: application)
+      scheduleSettleReads()
     } else if notification == kAXTitleChangedNotification as CFString {
       // Title notifications are registered on one window at a time. A queued
       // callback from the previous window of this PID still matches the
@@ -961,6 +1031,9 @@ class MainThing {
     }
 
     var data = NetworkMessage(app: applicationName, title: axString(windowTitle) ?? "")
+    // Set only when a branch below may have replaced the AX title, so title
+    // exclusion rules can still be matched against the original.
+    var originalTitle: String? = nil
 
     if CHROME_BROWSERS.contains(applicationName) {
       debug("Chrome browser detected, extracting URL and title")
@@ -1034,11 +1107,18 @@ class MainThing {
         let axApp = AXUIElementCreateApplication(application.processIdentifier)
         AXUIElementSetAttributeValue(axApp, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
       }
+    } else if ZOOM_BUNDLE_IDS.contains(application.bundleIdentifier ?? ""), !researchEnabled, !excludeTitle, let window = window {
+      // Zoom titles every meeting window "Zoom Meeting"; record the meeting's
+      // topic instead when the focused window exposes one. Skipped when the
+      // title is going to be discarded anyway (research mode, exclude-title).
+      let windowTitle = data.title ?? ""
+      originalTitle = windowTitle
+      data.title = zoomMeetingTitle(topic: zoomMeetingTopic(window: window), windowTitle: windowTitle)
     }
 
     if researchEnabled {
       data = applyResearchFilter(data)
-    } else if excludeTitle || titleShouldBeExcluded(data.title ?? "") {
+    } else if excludeTitle || titlesForExclusionCheck(finalTitle: data.title ?? "", originalTitle: originalTitle).contains(where: titleShouldBeExcluded) {
       data.title = "excluded"
       // the URL identifies the page at least as precisely as the title does,
       // so an excluded window must not report it either
@@ -1056,6 +1136,10 @@ class MainThing {
 
 // TODO I believe this is handled by the python wrapper so it isn't needed here
 func checkAccess() -> Bool {
+  if hasPromptedForAccess {
+    return AXIsProcessTrusted()
+  }
+  hasPromptedForAccess = true
   let checkOptPrompt = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as NSString
   let options = [checkOptPrompt: true]
   let accessEnabled = AXIsProcessTrustedWithOptions(options as CFDictionary?)
